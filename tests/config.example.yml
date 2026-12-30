@@ -1,0 +1,18 @@
+flaresolverr: 'http://localhost:8191/v1'
+clearance: 'http://localhost:8000/challenge'
+secrets:
+  alexfilm:
+    username: 'your_username'
+    password: 'your_password'
+  baibako:
+    username: 'your_username'
+    password: 'your_password'
+  lostfilm:
+    username: 'your_username'
+    password: 'your_password'
+  newstudio:
+    username: 'your_username'
+    password: 'your_password'
+  kinozal:
+    username: 'your_username'
+    password: 'your_password'

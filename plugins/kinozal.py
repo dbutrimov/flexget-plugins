@@ -16,6 +16,7 @@ from flexget.event import event
 from flexget.manager import Session
 from flexget.plugin import PluginError
 from requests import Session as RequestsSession, PreparedRequest, RequestException
+from requests.adapters import HTTPAdapter
 from requests.auth import AuthBase
 from sqlalchemy import Column, Unicode, Integer, DateTime
 from sqlalchemy.orm import Session as OrmSession
@@ -28,14 +29,16 @@ SCHEMA_VER = 0
 log = logging.getLogger(PLUGIN_NAME)
 Base = versioned_base(PLUGIN_NAME, SCHEMA_VER)
 
-BASE_URL = 'http://kinozal.tv'
-COOKIES_DOMAIN = '.kinozal.tv'
+BASE_URL = 'https://kinozal.me'
 
-HOST_REGEXP = re.compile(r'^https?://(?:www\.)?(?:.+\.)?kinozal\.tv', flags=re.IGNORECASE)
+HOST_REGEXP = re.compile(
+    r'^((?:(https?)://)?(?:www\.)?((?:[^.]+\.)?(kinozal\.(?:tv|guru|me))))(?:/.*)?$',
+    flags=re.IGNORECASE)
+LOGIN_REGEX = re.compile(
+    r'^((?:(https?)://)?(?:www\.)?((?:[^.]+\.)?(kinozal\.(?:tv|guru|me))))/login\.php(\?.*)?$',
+    flags=re.IGNORECASE)
 
-
-def validate_host(url: Text) -> bool:
-    return HOST_REGEXP.match(url) is not None
+AUTH_COOKIES = ('uid', 'pass')
 
 
 # region KinozalAuthPlugin
@@ -52,45 +55,161 @@ class KinozalAccount(Base):
         self.expiry_time = expiry_time
 
 
+def filter_auth_cookies(cookies: Optional[Dict]) -> Optional[Dict]:
+    """Return only auth cookies, or None if some of them are missing."""
+    result = {name: cookies[name] for name in AUTH_COOKIES if cookies and cookies.get(name)}
+    return result if len(result) == len(AUTH_COOKIES) else None
+
+
+def find_account_cookies(session: OrmSession, username: Text) -> Optional[Dict]:
+    account = session.query(KinozalAccount).filter(KinozalAccount.username == username).first()
+    if not account:
+        return None
+
+    cookies = filter_auth_cookies(account.cookies)
+    if not cookies or account.expiry_time < datetime.now():
+        session.delete(account)
+        session.commit()
+        return None
+
+    return cookies
+
+
+class SecretDict(dict):
+    """FlexGet writes request arguments to the debug log, so the password must be hidden."""
+
+    def __repr__(self) -> str:
+        return '<hidden>'
+
+
+class NoAuth(AuthBase):
+    def __call__(self, r):
+        return r
+
+
 class KinozalAuth(AuthBase):
-    def try_authenticate(self, payload):
+    def __init__(self, username: Text, password: Text, requests: RequestsSession,
+                 cookies: Dict = None, session: OrmSession = None) -> None:
+        self.__username = username
+        self.__password = password
+        self.__requests = requests
+        self.__session = session
+        self.__authenticating = False
+        self.__cookies = cookies or self.__read_cookies()
+
+    @property
+    def authenticating(self) -> bool:
+        return self.__authenticating
+
+    def set_requests(self, requests: RequestsSession) -> None:
+        self.__requests = requests
+
+    @staticmethod
+    def __try_authenticate(url, payload, requests: RequestsSession) -> Dict:
+        match = Kinozal.match_url(url)
+        if not match:
+            raise PluginError('Invalid url `{0}`'.format(url))
+        base_url = match['origin']
+
+        # Do not send rejected cookies of the previous login
+        for cookie in list(requests.cookies):
+            if cookie.name in AUTH_COOKIES and Kinozal.match_url(cookie.domain.lstrip('.')):
+                requests.cookies.clear(cookie.domain, cookie.path, cookie.name)
+
         for _ in range(5):
-            with RequestsSession() as session:
-                response = session.post('{0}/takelogin.php'.format(BASE_URL), data=payload)
-                response.raise_for_status()
+            response = requests.post('{0}/takelogin.php'.format(base_url), data=payload, auth=NoAuth())
+            response.raise_for_status()
 
-                cookies = session.cookies.get_dict(domain=COOKIES_DOMAIN)
-                if cookies and len(cookies) > 0:
-                    return cookies
-
+            # Do not use cookies of the session: they can contain cookies which are not related to this login
+            cookies = {}
+            for x in response.history + [response]:
+                cookies.update(x.cookies.get_dict())
+            cookies = filter_auth_cookies(cookies)
+            if cookies:
+                return cookies
             sleep(3)
 
         raise PluginError('Unable to obtain cookies from Kinozal. Looks like invalid username or password.')
 
-    def __init__(self, username: Text, password: Text, cookies: Dict = None, session: OrmSession = None) -> None:
-        if cookies is None:
-            log.debug('Kinozal cookie not found. Requesting new one.')
-            payload_ = {'username': username, 'password': password}
-            self.__cookies = self.try_authenticate(payload_)
-            if session:
-                session.add(
-                    KinozalAccount(
-                        username=username,
-                        cookies=self.__cookies,
-                        expiry_time=datetime.now() + timedelta(days=1)))
-                session.commit()
-                # else:
-                #     raise ValueError(
-                #         'session can not be None if cookies is None')
-        else:
+    def __read_cookies(self) -> Optional[Dict]:
+        if not self.__session:
+            return None
+
+        return find_account_cookies(self.__session, self.__username)
+
+    def __write_cookies(self, cookies: Optional[Dict]) -> None:
+        if not self.__session:
+            return
+
+        if not cookies:
+            account = self.__session.query(KinozalAccount).filter(KinozalAccount.username == self.__username).first()
+            if not account:
+                return
+
+            self.__session.delete(account)
+            self.__session.commit()
+            return
+
+        self.__session.add(
+            KinozalAccount(
+                username=self.__username,
+                cookies=cookies,
+                expiry_time=datetime.now() + timedelta(days=1)))
+        self.__session.commit()
+
+    def __get_cookies(self, url) -> Dict:
+        if self.__cookies:
             log.debug('Using previously saved cookie.')
-            self.__cookies = cookies
+            return self.__cookies
+
+        log.debug('Kinozal cookie not found. Requesting new one.')
+        payload_ = SecretDict(username=self.__username, password=self.__password)
+        self.__authenticating = True
+        try:
+            self.__cookies = self.__try_authenticate(url, payload_, self.__requests)
+        finally:
+            self.__authenticating = False
+        self.__write_cookies(self.__cookies)
+
+        return self.__cookies
+
+    def reset_cookies(self):
+        self.__cookies = None
+        self.__write_cookies(None)
+
+    def prepare_request(self, request: PreparedRequest) -> PreparedRequest:
+        match = Kinozal.match_url(request.url)
+        if match:
+            base_url = match['origin']
+            # Keep other cookies of the request
+            pairs = (x.strip().partition('=') for x in request.headers.get('Cookie', '').split(';'))
+            cookies = {name: value for name, _, value in pairs if name}
+            cookies.update(self.__get_cookies(base_url))
+            request.headers['Cookie'] = '; '.join('{0}={1}'.format(key, val) for key, val in cookies.items())
+        return request
 
     def __call__(self, request: PreparedRequest) -> PreparedRequest:
-        # request.prepare_cookies(self.__cookies)
-        if validate_host(request.url):
-            request.headers['Cookie'] = '; '.join('{0}={1}'.format(key, val) for key, val in self.__cookies.items())
-        return request
+        return self.prepare_request(request)
+
+
+class KinozalReAuthAdapter(HTTPAdapter):
+    def __init__(self, auth: KinozalAuth):
+        super().__init__()
+        self.__auth = auth
+
+    def send(self, request, stream=False, timeout=None, verify=True, cert=None, proxies=None):
+        response = super().send(request, stream, timeout, verify, cert, proxies)
+        # Login uses the same session, so it must not cause another login
+        if response.status_code == 302 and not self.__auth.authenticating:
+            # Location can be relative
+            redirect_location = urljoin(request.url, response.headers.get('location', ''))
+            if LOGIN_REGEX.match(redirect_location):
+                response.close()
+                self.__auth.reset_cookies()
+                request = self.__auth.prepare_request(request)
+                response = super().send(request, stream, timeout, verify, cert, proxies)
+
+        return response
 
 
 class KinozalAuthPlugin(object):
@@ -113,17 +232,9 @@ class KinozalAuthPlugin(object):
     auth_cache = {}
 
     def try_find_cookie(self, session: OrmSession, username: Text) -> Optional[Dict]:
-        account = session.query(KinozalAccount).filter(KinozalAccount.username == username).first()
-        if account:
-            if account.expiry_time < datetime.now():
-                session.delete(account)
-                session.commit()
-                return None
-            return account.cookies
-        else:
-            return None
+        return find_account_cookies(session, username)
 
-    def get_auth_handler(self, config: Dict) -> Dict:
+    def get_auth_handler(self, config: Dict, requests: RequestsSession) -> KinozalAuth:
         username = config.get('username')
         if not username or len(username) <= 0:
             raise PluginError('Username are not configured.')
@@ -131,19 +242,28 @@ class KinozalAuthPlugin(object):
         if not password or len(password) <= 0:
             raise PluginError('Password are not configured.')
 
+        # The password can be changed in the config while the daemon is running
+        cache_key = (username, password)
         with Session() as session:
-            cookies = self.try_find_cookie(session, username)
-            if username not in self.auth_cache:
-                auth_handler = KinozalAuth(username, password, cookies, session)
-                self.auth_cache[username] = auth_handler
+            if cache_key not in self.auth_cache:
+                cookies = self.try_find_cookie(session, username)
+                auth_handler = KinozalAuth(username, password, requests, cookies, session)
+                self.auth_cache[cache_key] = auth_handler
             else:
-                auth_handler = self.auth_cache[username]
+                auth_handler = self.auth_cache[cache_key]
+                # Each task has its own session
+                auth_handler.set_requests(requests)
 
         return auth_handler
 
     @plugin.priority(plugin.PRIORITY_DEFAULT)
     def on_task_start(self, task, config):
-        task.requests.auth = self.get_auth_handler(config)
+        auth = self.get_auth_handler(config, task.requests)
+        task.requests.auth = auth
+
+        adapter = KinozalReAuthAdapter(auth)
+        task.requests.mount('https://', adapter)
+        task.requests.mount('http://', adapter)
 
     # Run before all downloads
     @plugin.priority(plugin.PRIORITY_FIRST)
@@ -154,13 +274,15 @@ class KinozalAuthPlugin(object):
                 continue
 
             url = entry['url']
-            if not validate_host(url):
+
+            match = Kinozal.match_url(url)
+            if not match:
                 log.debug('entry %s has invalid host, skipping', entry)
                 continue
 
             username = config.get('username')
             log.debug('setting auth with username %s for %s', username, entry)
-            entry['download_auth'] = self.get_auth_handler(config)
+            entry['download_auth'] = self.get_auth_handler(config, task.requests)
 
 
 # endregion
@@ -222,7 +344,9 @@ SORT_ORDER = {
     'asc': 1
 }
 
-DETAILS_URL_REGEXP = re.compile(r'^https?://(?:www\.)?kinozal\.tv/details\.php\?id=(\d+).*$', flags=re.IGNORECASE)
+DETAILS_URL_REGEXP = re.compile(
+    r'^https?://(?:www\.)?kinozal\.(?:tv|guru|me)/details\.php\?id=(\d+).*$',
+    flags=re.IGNORECASE)
 INFO_HASH_REGEXP = re.compile(r'^.*\s+(\w+)$', flags=re.IGNORECASE)
 
 
@@ -321,8 +445,22 @@ class KinozalParser(object):
 
 class Kinozal(object):
     @staticmethod
-    def get_info_hash(requests: RequestsSession, topic_id: int) -> Optional[Text]:
-        response = requests.get('{0}/get_srv_details.php?id={1}&action=2'.format(BASE_URL, topic_id))
+    def match_url(url: Text) -> Optional[Dict]:
+        match = HOST_REGEXP.match(url)
+        if not match:
+            return None
+
+        return {
+            'origin': match.group(1),
+            'scheme': match.group(2),
+            'host': match.group(3),
+            'domain': match.group(4),
+        }
+
+    @staticmethod
+    def get_info_hash(requests: RequestsSession, topic_id: int, base_url=BASE_URL) -> Optional[Text]:
+        base_url = BASE_URL if not base_url else base_url
+        response = requests.get('{0}/get_srv_details.php?id={1}&action=2'.format(base_url, topic_id))
         response.raise_for_status()
         return KinozalParser.parse_info_hash(response.text)
 
@@ -330,7 +468,8 @@ class Kinozal(object):
     def search(requests: RequestsSession, search_string, page=0,
                category=DEFAULT_CATEGORY, quality=DEFAULT_QUALITY,
                filter_=DEFAULT_FILTER, sort_by=DEFAULT_SORT,
-               sort_order=DEFAULT_SORT_ORDER) -> Optional[Set[KinozalSearchEntry]]:
+               sort_order=DEFAULT_SORT_ORDER,
+               base_url=BASE_URL) -> Optional[Set[KinozalSearchEntry]]:
         payload = {
             'page': page,
             's': search_string,
@@ -343,7 +482,9 @@ class Kinozal(object):
             'f': sort_order
         }
 
-        response = requests.get('{0}/browse.php'.format(BASE_URL), params=payload)
+        base_url = BASE_URL if not base_url else base_url
+
+        response = requests.get('{0}/browse.php'.format(base_url), params=payload)
         response.raise_for_status()
 
         return KinozalParser.parse_search_result(response.text, response.url)
@@ -355,9 +496,11 @@ class KinozalPlugin(object):
     schema = {
         'oneOf': [
             {'type': 'boolean'},
+            {'type': 'string'},
             {
                 'type': 'object',
                 'properties': {
+                    'origin': {'type': 'string'},
                     'category': {
                         'oneOf': [
                             {'type': 'string', 'enum': list(CATEGORIES)},
@@ -399,13 +542,23 @@ class KinozalPlugin(object):
 
     def url_rewrite(self, task, entry):
         url = entry['url']
+
+        match = Kinozal.match_url(url)
+        if not match:
+            log.warning("Url don't matched: {0}".format(url))
+            return False
+        base_url = match['origin']
+
         topic_id = KinozalParser.parse_topic_id(url)
         if not topic_id:
             log.warning("Url don't matched: {0}".format(url))
             return False
 
-        url = '{0}/download.php?id={1}'.format(BASE_URL, topic_id)
+        entry['original_url'] = url
+
+        url = '{0}/download.php?id={1}'.format(base_url, topic_id)
         entry['url'] = url
+
         return True
 
     @plugin.priority(plugin.PRIORITY_LAST)
@@ -415,6 +568,13 @@ class KinozalPlugin(object):
             return
         for entry in task.entries:
             url = entry['url']
+
+            match = Kinozal.match_url(url)
+            if not match:
+                log.debug('Invalid url `{0}`, skipping'.format(url))
+                continue
+            base_url = match['origin']
+
             topic_id = KinozalParser.parse_topic_id(url)
             if not topic_id:
                 log.debug('Invalid url `{0}`, skipping'.format(url))
@@ -423,7 +583,7 @@ class KinozalPlugin(object):
                 log.debug('Entry {0} has no torrent_info_hash, skipping'.format(entry))
                 continue
             torrent_info_hash = entry['torrent_info_hash'].lower()
-            info_hash = Kinozal.get_info_hash(task.requests, topic_id)
+            info_hash = Kinozal.get_info_hash(task.requests, topic_id, base_url=base_url)
             log.debug('Equals hash info {0} with {1}...'.format(torrent_info_hash, info_hash))
             if torrent_info_hash == info_hash:
                 entry.reject('Already up-to-date torrent with this infohash')
@@ -433,11 +593,20 @@ class KinozalPlugin(object):
             entry.accept()
 
     def search(self, task, entry, config=None):
+        base_url = None
+        if isinstance(config, str):
+            base_url = config
+
         if not isinstance(config, dict):
             config = {}
 
+        base_url = config.get('origin', BASE_URL) if not base_url else base_url
+        match = Kinozal.match_url(base_url)
+        if not match:
+            raise PluginError('Invalid origin: {0}'.format(base_url))
+
         category = config.get('category', DEFAULT_CATEGORY)
-        if not isinstance(config, int):
+        if not isinstance(category, int):
             category = CATEGORIES.get(category, DEFAULT_CATEGORY)
 
         quality = config.get('quality', DEFAULT_QUALITY)
@@ -462,7 +631,8 @@ class KinozalPlugin(object):
                 search_result = Kinozal.search(task.requests, search_string,
                                                category=category, quality=quality,
                                                filter_=filter, sort_by=sort_by,
-                                               sort_order=sort_order)
+                                               sort_order=sort_order,
+                                               base_url=base_url)
             except RequestException as e:
                 log.error("Error while fetching page: {0}".format(e))
                 sleep(3)

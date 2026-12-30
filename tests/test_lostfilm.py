@@ -1,33 +1,34 @@
 # -*- coding: utf-8 -*-
 
+from typing import Optional
+
 import requests
 import unittest
-import yaml
 
-from . import lostfilm, ContentType
+from . import config, lostfilm, flaresolverr, clearance, ContentType
 
 
 class TestLostFilm(unittest.TestCase):
     def setUp(self):
-        with open("test_config.yml", 'r') as stream:
-            config = yaml.safe_load(stream)
-            config = config['secrets']['lostfilm']
+        clearance_endpoint = config.find_endpoint('clearance')
+        flaresolverr_endpoint = config.find_endpoint('flaresolverr')
+        secrets = config.get_secrets('lostfilm')
+        self._username = secrets['username']
+        self._password = secrets['password']
 
-            self._username = config['username']
-            self._password = config['password']
-
-            flaresolverr_endpoint = config.get('flaresolverr')
-            if flaresolverr_endpoint and len(flaresolverr_endpoint) > 0:
-                flaresolverr = lostfilm.FlareSolverr(flaresolverr_endpoint)
-            else:
-                flaresolverr = None
-
-            self._auth = lostfilm.LostFilmAuth(self._username, self._password, flaresolverr=flaresolverr)
+        if clearance_endpoint:
+            self._requests = clearance.Clearance.create_clearance(clearance_endpoint)
+        elif flaresolverr_endpoint:
+            self._requests = flaresolverr.FlareSolverr.create_solverr(flaresolverr_endpoint)
+        else:
             self._requests = requests.Session()
-            self._requests.auth = self._auth
+
+        self._auth = lostfilm.LostFilmAuth(self._username, self._password, requests=self._requests)
+        self._requests.auth = self._auth
 
     def tearDown(self):
-        self._requests.close()
+        del self._requests
+        del self._auth
 
     def test_shows(self):
         shows = lostfilm.LostFilm.get_shows(self._requests)
@@ -38,7 +39,7 @@ class TestLostFilm(unittest.TestCase):
         self.assertRaises(Exception)
 
     def test_episode(self):
-        episode = lostfilm.LostFilm.get_show_episode(self._requests, 'The_Blacklist', 5, 11)
+        episode = lostfilm.LostFilm.get_show_episode(self._requests, 'The_Rookie', 5, 17)
         print(u"[{0} - s{1:02d}e{2:02d}] {3}".format(episode.show_id, episode.season, episode.episode, episode.title))
 
         torrents = lostfilm.LostFilm.get_episode_torrents(
@@ -57,7 +58,7 @@ class TestLostFilm(unittest.TestCase):
         self.assertRaises(Exception)
 
     def test_episode_torrents(self):
-        torrents = lostfilm.LostFilm.get_episode_torrents(self._requests, 412, 1, 5)
+        torrents = lostfilm.LostFilm.get_episode_torrents(self._requests, 384, 5, 17)
         for torrent in torrents:
             print(u"[{0}] {1} - {2}".format(torrent.label, torrent.title, torrent.url))
 

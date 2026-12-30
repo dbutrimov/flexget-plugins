@@ -3,22 +3,18 @@
 import unittest
 
 import requests
-import yaml
 
-from . import alexfilm, ContentType
+from . import config, alexfilm, ContentType
 
 class TestAlexFilm(unittest.TestCase):
     def setUp(self):
-        with open("test_config.yml", 'r') as stream:
-            config = yaml.safe_load(stream)
-            config = config['secrets']['alexfilm']
+        secrets = config.get_secrets('alexfilm')
+        self._username = secrets['username']
+        self._password = secrets['password']
 
-            self._username = config['username']
-            self._password = config['password']
-
-            self._auth = alexfilm.AlexFilmAuth(self._username, self._password)
-            self._requests = requests.Session()
-            self._requests.auth = self._auth
+        self._auth = alexfilm.AlexFilmAuth(self._username, self._password)
+        self._requests = requests.Session()
+        self._requests.auth = self._auth
 
     def tearDown(self):
         self._requests.close()
