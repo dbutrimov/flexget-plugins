@@ -61,6 +61,13 @@ class LostFilmAccount(Base):
         self.expiry_time = expiry_time
 
 
+class SecretDict(dict):
+    """FlexGet writes request arguments to the debug log, so the password must be hidden."""
+
+    def __repr__(self) -> str:
+        return '<hidden>'
+
+
 class LostFilmAuth(AuthBase):
     """
     Supports downloading of torrents from 'lostfilm' tracker
@@ -102,7 +109,7 @@ class LostFilmAuth(AuthBase):
         if cookies is None:
             log.debug('LostFilm cookie not found. Requesting new one.')
 
-            payload_ = {
+            payload_ = SecretDict({
                 'act': 'users',
                 'type': 'login',
                 'mail': username,
@@ -110,7 +117,7 @@ class LostFilmAuth(AuthBase):
                 'need_captcha': '',
                 'captcha': '',
                 'rem': 1
-            }
+            })
 
             self.__cookies = self.try_authenticate(payload_)
             if session:
@@ -134,7 +141,11 @@ class LostFilmAuth(AuthBase):
 
     def __call__(self, request: PreparedRequest) -> PreparedRequest:
         if validate_host(request.url):
-            request.headers['Cookie'] = '; '.join('{0}={1}'.format(key, val) for key, val in self.__cookies.items())
+            # Keep other cookies of the request
+            pairs = (x.strip().partition('=') for x in request.headers.get('Cookie', '').split(';'))
+            cookies = {name: value for name, _, value in pairs if name}
+            cookies.update(self.__cookies)
+            request.headers['Cookie'] = '; '.join('{0}={1}'.format(key, val) for key, val in cookies.items())
         return request
 
 
