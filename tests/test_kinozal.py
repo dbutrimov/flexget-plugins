@@ -38,7 +38,7 @@ class TestKinozal(unittest.TestCase):
 
     def test_download(self):
         topic_id = 1947026
-        url = 'https://kinozal.tv/download.php?id={0}'.format(topic_id)
+        url = '{0}/download.php?id={1}'.format(kinozal.BASE_URL, topic_id)
         response = self._requests.get(url)
         response.raise_for_status()
         ContentType.raise_not_torrent(response)
