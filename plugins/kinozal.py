@@ -38,6 +38,8 @@ LOGIN_REGEX = re.compile(
     r'^((?:(https?)://)?(?:www\.)?((?:[^.]+\.)?(kinozal\.(?:tv|guru|me))))/login\.php(\?.*)?$',
     flags=re.IGNORECASE)
 
+AUTH_COOKIES = ('uid', 'pass')
+
 
 # region KinozalAuthPlugin
 class KinozalAccount(Base):
@@ -53,31 +55,78 @@ class KinozalAccount(Base):
         self.expiry_time = expiry_time
 
 
+def filter_auth_cookies(cookies: Optional[Dict]) -> Optional[Dict]:
+    """Return only auth cookies, or None if some of them are missing."""
+    result = {name: cookies[name] for name in AUTH_COOKIES if cookies and cookies.get(name)}
+    return result if len(result) == len(AUTH_COOKIES) else None
+
+
+def find_account_cookies(session: OrmSession, username: Text) -> Optional[Dict]:
+    account = session.query(KinozalAccount).filter(KinozalAccount.username == username).first()
+    if not account:
+        return None
+
+    cookies = filter_auth_cookies(account.cookies)
+    if not cookies or account.expiry_time < datetime.now():
+        session.delete(account)
+        session.commit()
+        return None
+
+    return cookies
+
+
+class SecretDict(dict):
+    """FlexGet writes request arguments to the debug log, so the password must be hidden."""
+
+    def __repr__(self) -> str:
+        return '<hidden>'
+
+
+class NoAuth(AuthBase):
+    def __call__(self, r):
+        return r
+
+
 class KinozalAuth(AuthBase):
-    def __init__(self, username: Text, password: Text, cookies: Dict = None, session: OrmSession = None) -> None:
+    def __init__(self, username: Text, password: Text, requests: RequestsSession,
+                 cookies: Dict = None, session: OrmSession = None) -> None:
         self.__username = username
         self.__password = password
+        self.__requests = requests
         self.__session = session
+        self.__authenticating = False
         self.__cookies = cookies or self.__read_cookies()
 
+    @property
+    def authenticating(self) -> bool:
+        return self.__authenticating
+
+    def set_requests(self, requests: RequestsSession) -> None:
+        self.__requests = requests
+
     @staticmethod
-    def __try_authenticate(url, payload) -> Dict:
+    def __try_authenticate(url, payload, requests: RequestsSession) -> Dict:
         match = Kinozal.match_url(url)
         if not match:
             raise PluginError('Invalid url `{0}`'.format(url))
         base_url = match['origin']
 
-        domain = match['domain']
-        cookies_domain = '.{0}'.format(domain)
+        # Do not send rejected cookies of the previous login
+        for cookie in list(requests.cookies):
+            if cookie.name in AUTH_COOKIES and Kinozal.match_url(cookie.domain.lstrip('.')):
+                requests.cookies.clear(cookie.domain, cookie.path, cookie.name)
+
         for _ in range(5):
-            with RequestsSession() as session:
-                response = session.post('{0}/takelogin.php'.format(base_url), data=payload)
-                response.raise_for_status()
+            response = requests.post('{0}/takelogin.php'.format(base_url), data=payload, auth=NoAuth())
+            response.raise_for_status()
 
-                cookies = session.cookies.get_dict(domain=cookies_domain)
-                if cookies and len(cookies) > 0:
-                    return cookies
-
+            # Do not use cookies of the session: they can contain cookies which are not related to this login
+            cookies = {}
+            for x in response.history + [response]:
+                cookies.update(x.cookies.get_dict())
+            cookies = filter_auth_cookies(cookies)
+            if cookies:
+                return cookies
             sleep(3)
 
         raise PluginError('Unable to obtain cookies from Kinozal. Looks like invalid username or password.')
@@ -86,16 +135,7 @@ class KinozalAuth(AuthBase):
         if not self.__session:
             return None
 
-        account = self.__session.query(KinozalAccount).filter(KinozalAccount.username == self.__username).first()
-        if not account:
-            return None
-
-        if account.expiry_time < datetime.now():
-            self.__session.delete(account)
-            self.__session.commit()
-            return None
-
-        return account.cookies
+        return find_account_cookies(self.__session, self.__username)
 
     def __write_cookies(self, cookies: Optional[Dict]) -> None:
         if not self.__session:
@@ -123,8 +163,12 @@ class KinozalAuth(AuthBase):
             return self.__cookies
 
         log.debug('Kinozal cookie not found. Requesting new one.')
-        payload_ = {'username': self.__username, 'password': self.__password}
-        self.__cookies = self.__try_authenticate(url, payload_)
+        payload_ = SecretDict(username=self.__username, password=self.__password)
+        self.__authenticating = True
+        try:
+            self.__cookies = self.__try_authenticate(url, payload_, self.__requests)
+        finally:
+            self.__authenticating = False
         self.__write_cookies(self.__cookies)
 
         return self.__cookies
@@ -137,7 +181,10 @@ class KinozalAuth(AuthBase):
         match = Kinozal.match_url(request.url)
         if match:
             base_url = match['origin']
-            cookies = self.__get_cookies(base_url)
+            # Keep other cookies of the request
+            pairs = (x.strip().partition('=') for x in request.headers.get('Cookie', '').split(';'))
+            cookies = {name: value for name, _, value in pairs if name}
+            cookies.update(self.__get_cookies(base_url))
             request.headers['Cookie'] = '; '.join('{0}={1}'.format(key, val) for key, val in cookies.items())
         return request
 
@@ -152,9 +199,12 @@ class KinozalReAuthAdapter(HTTPAdapter):
 
     def send(self, request, stream=False, timeout=None, verify=True, cert=None, proxies=None):
         response = super().send(request, stream, timeout, verify, cert, proxies)
-        if response.status_code == 302:
-            redirect_location = response.headers.get('location')
+        # Login uses the same session, so it must not cause another login
+        if response.status_code == 302 and not self.__auth.authenticating:
+            # Location can be relative
+            redirect_location = urljoin(request.url, response.headers.get('location', ''))
             if LOGIN_REGEX.match(redirect_location):
+                response.close()
                 self.__auth.reset_cookies()
                 request = self.__auth.prepare_request(request)
                 response = super().send(request, stream, timeout, verify, cert, proxies)
@@ -182,17 +232,9 @@ class KinozalAuthPlugin(object):
     auth_cache = {}
 
     def try_find_cookie(self, session: OrmSession, username: Text) -> Optional[Dict]:
-        account = session.query(KinozalAccount).filter(KinozalAccount.username == username).first()
-        if account:
-            if account.expiry_time < datetime.now():
-                session.delete(account)
-                session.commit()
-                return None
-            return account.cookies
-        else:
-            return None
+        return find_account_cookies(session, username)
 
-    def get_auth_handler(self, config: Dict) -> KinozalAuth:
+    def get_auth_handler(self, config: Dict, requests: RequestsSession) -> KinozalAuth:
         username = config.get('username')
         if not username or len(username) <= 0:
             raise PluginError('Username are not configured.')
@@ -200,19 +242,23 @@ class KinozalAuthPlugin(object):
         if not password or len(password) <= 0:
             raise PluginError('Password are not configured.')
 
+        # The password can be changed in the config while the daemon is running
+        cache_key = (username, password)
         with Session() as session:
-            if username not in self.auth_cache:
+            if cache_key not in self.auth_cache:
                 cookies = self.try_find_cookie(session, username)
-                auth_handler = KinozalAuth(username, password, cookies, session)
-                self.auth_cache[username] = auth_handler
+                auth_handler = KinozalAuth(username, password, requests, cookies, session)
+                self.auth_cache[cache_key] = auth_handler
             else:
-                auth_handler = self.auth_cache[username]
+                auth_handler = self.auth_cache[cache_key]
+                # Each task has its own session
+                auth_handler.set_requests(requests)
 
         return auth_handler
 
     @plugin.priority(plugin.PRIORITY_DEFAULT)
     def on_task_start(self, task, config):
-        auth = self.get_auth_handler(config)
+        auth = self.get_auth_handler(config, task.requests)
         task.requests.auth = auth
 
         adapter = KinozalReAuthAdapter(auth)
@@ -236,7 +282,7 @@ class KinozalAuthPlugin(object):
 
             username = config.get('username')
             log.debug('setting auth with username %s for %s', username, entry)
-            entry['download_auth'] = self.get_auth_handler(config)
+            entry['download_auth'] = self.get_auth_handler(config, task.requests)
 
 
 # endregion
