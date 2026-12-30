@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
 
-import cgi
 import json
 
 from requests import Response
@@ -33,7 +32,7 @@ class ContentType(object):
 
     @staticmethod
     def is_torrent(content_type: str) -> bool:
-        mimetype, options = cgi.parse_header(content_type)
+        mimetype = content_type.split(';', 1)[0].strip()
         return mimetype.lower() == ContentType.TORRENT_CONTENT_TYPE
 
     @staticmethod
