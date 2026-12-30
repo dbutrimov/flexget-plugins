@@ -4,37 +4,27 @@ from typing import Optional
 
 import requests
 import unittest
-import yaml
 
-from . import lostfilm, flaresolverr, clearance, ContentType
+from . import config, lostfilm, flaresolverr, clearance, ContentType
 
 
 class TestLostFilm(unittest.TestCase):
     def setUp(self):
-        with open("test_config.yml", 'r') as stream:
-            config = yaml.safe_load(stream)
-            clearance_config = config.get('clearance')
-            flaresolverr_config = config.get('flaresolverr')
-            config = config['secrets']['lostfilm']
+        clearance_endpoint = config.find_endpoint('clearance')
+        flaresolverr_endpoint = config.find_endpoint('flaresolverr')
+        secrets = config.get_secrets('lostfilm')
+        self._username = secrets['username']
+        self._password = secrets['password']
 
-            self._username = config['username']
-            self._password = config['password']
+        if clearance_endpoint:
+            self._requests = clearance.Clearance.create_clearance(clearance_endpoint)
+        elif flaresolverr_endpoint:
+            self._requests = flaresolverr.FlareSolverr.create_solverr(flaresolverr_endpoint)
+        else:
+            self._requests = requests.Session()
 
-            if clearance_config:
-                endpoint = clearance_config \
-                    if isinstance(clearance_config, str) \
-                    else clearance_config.get('endpoint')
-                self._requests = clearance.Clearance.create_clearance(endpoint)
-            elif flaresolverr_config:
-                endpoint = flaresolverr_config \
-                    if isinstance(flaresolverr_config, str) \
-                    else flaresolverr_config.get('endpoint')
-                self._requests = flaresolverr.FlareSolverr.create_solverr(endpoint)
-            else:
-                self._requests = requests.Session()
-
-            self._auth = lostfilm.LostFilmAuth(self._username, self._password, requests=self._requests)
-            self._requests.auth = self._auth
+        self._auth = lostfilm.LostFilmAuth(self._username, self._password, requests=self._requests)
+        self._requests.auth = self._auth
 
     def tearDown(self):
         del self._requests

@@ -2,18 +2,14 @@
 
 import unittest
 
-import yaml
-
-from . import clearance
+from . import config, clearance
 
 
 class TestClearance(unittest.TestCase):
     def setUp(self):
-        with open("test_config.yml", 'r') as stream:
-            config = yaml.safe_load(stream)
-            endpoint = config['clearance']
+        endpoint = config.get_endpoint('clearance')
 
-            self._requests = clearance.Clearance.create_clearance(endpoint)
+        self._requests = clearance.Clearance.create_clearance(endpoint)
 
     def tearDown(self):
         self._requests.close()

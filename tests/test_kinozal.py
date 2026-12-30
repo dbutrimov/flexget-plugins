@@ -3,28 +3,24 @@
 import unittest
 
 import requests
-import yaml
 
 from plugins.kinozal import KinozalReAuthAdapter
-from . import kinozal, ContentType
+from . import config, kinozal, ContentType
 
 
 class TestKinozal(unittest.TestCase):
     def setUp(self):
-        with open("test_config.yml", 'r') as stream:
-            config = yaml.safe_load(stream)
-            config = config['secrets']['kinozal']
+        secrets = config.get_secrets('kinozal')
+        self._username = secrets['username']
+        self._password = secrets['password']
 
-            self._username = config['username']
-            self._password = config['password']
+        self._auth = kinozal.KinozalAuth(self._username, self._password)
+        self._requests = requests.Session()
+        self._requests.auth = self._auth
 
-            self._auth = kinozal.KinozalAuth(self._username, self._password)
-            self._requests = requests.Session()
-            self._requests.auth = self._auth
-
-            adapter = KinozalReAuthAdapter(self._auth)
-            self._requests.mount('https://', adapter)
-            self._requests.mount('http://', adapter)
+        adapter = KinozalReAuthAdapter(self._auth)
+        self._requests.mount('https://', adapter)
+        self._requests.mount('http://', adapter)
 
     def tearDown(self):
         self._requests.close()

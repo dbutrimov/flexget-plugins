@@ -5,23 +5,19 @@ import unittest
 
 import requests
 import urllib3
-import yaml
 
-from . import newstudio, ContentType
+from . import config, newstudio, ContentType
 
 
 class TestNewStudio(unittest.TestCase):
     def setUp(self):
-        with open("test_config.yml", 'r') as stream:
-            config = yaml.safe_load(stream)
-            config = config['secrets']['newstudio']
+        secrets = config.get_secrets('newstudio')
+        self._username = secrets['username']
+        self._password = secrets['password']
 
-            self._username = config['username']
-            self._password = config['password']
-
-            self._auth = newstudio.NewStudioAuth(self._username, self._password)
-            self._requests = requests.session()
-            self._requests.auth = self._auth
+        self._auth = newstudio.NewStudioAuth(self._username, self._password)
+        self._requests = requests.session()
+        self._requests.auth = self._auth
 
     def tearDown(self):
         self._requests.close()

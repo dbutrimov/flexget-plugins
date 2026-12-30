@@ -2,18 +2,14 @@
 
 import unittest
 
-import yaml
-
-from . import flaresolverr
+from . import config, flaresolverr
 
 
 class TestFlareSolverr(unittest.TestCase):
     def setUp(self):
-        with open("test_config.yml", 'r') as stream:
-            config = yaml.safe_load(stream)
-            endpoint = config['flaresolverr']
+        endpoint = config.get_endpoint('flaresolverr')
 
-            self._requests = flaresolverr.FlareSolverr.create_solverr(endpoint)
+        self._requests = flaresolverr.FlareSolverr.create_solverr(endpoint)
 
     def tearDown(self):
         self._requests.close()
