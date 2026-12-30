@@ -89,3 +89,23 @@ alexfilm_auth:
   username: 'username_here'
   password: 'password_here'
 ```
+
+---
+
+## Tests
+
+The tests log in to real trackers and need a config with credentials. Keep it outside the repository:
+
+```shell
+mkdir -p ~/.config/flexget-plugins
+cp tests/config.example.yml ~/.config/flexget-plugins/config.yml
+chmod 600 ~/.config/flexget-plugins/config.yml
+```
+
+Fill in the copy and run the tests:
+
+```shell
+python -m unittest tests.test_kinozal
+```
+
+Set `FLEXGET_PLUGINS_CONFIG` to use a different path.
